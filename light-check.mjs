@@ -81,7 +81,15 @@ export function firstHlsChildUri(manifestText, hitEof = true) {
 function resolveChildUrl(rawUri, parentUrl, sourceHeaders = null) {
     if (!rawUri || rawUri.includes('$') || rawUri.includes('{$')) return null;
     try {
-        const child = new URL(rawUri, parentUrl.href);
+        let child = new URL(rawUri, parentUrl.href);
+        // Unwrap proxy-rewritten HLS/DASH child URIs (streamall-alexandria-proxy-v2 rewrites .m3u8 lines to /?url=<cdn>&base=...&h=...)
+        // so we preserve exact CDN origin/directory scoping and never double-wrap through the proxy.
+        if (child.searchParams.has('url') && (child.hostname.endsWith('.workers.dev') || child.searchParams.has('base'))) {
+            try {
+                const inner = new URL(child.searchParams.get('url'));
+                if (inner.protocol === 'https:') child = inner;
+            } catch (e) {}
+        }
         if (child.protocol !== 'https:') return null;
         if (!hasSignedEdgeCookie(sourceHeaders) && /^hcdn\d*\.hakunaymatata\.com$/i.test(child.hostname)) child.hostname = 'hcdn5.hakunaymatata.com';
         if (child.hostname === parentUrl.hostname) {
@@ -115,9 +123,20 @@ export function buildProbeHeaders(urlObj, source, rangeSpec) {
 }
 
 export function buildProxyProbeUrl(proxyBase, targetHref, sourceHeaders) {
-    let url = proxyBase + encodeURIComponent(targetHref) + '&base=' + encodeURIComponent('https://vidlink.pro');
     const clean = sanitizeStreamHeaders(sourceHeaders);
-    if (Object.keys(clean).length) {
+    const hasClean = Object.keys(clean).length > 0;
+    try {
+        const proxyU = new URL(proxyBase);
+        const targetU = new URL(targetHref);
+        if (targetU.origin === proxyU.origin && targetU.pathname === proxyU.pathname && targetU.searchParams.has('url')) {
+            if (hasClean && !targetU.searchParams.has('h')) {
+                targetU.searchParams.set('h', Buffer.from(JSON.stringify(clean)).toString('base64url'));
+            }
+            return targetU.href;
+        }
+    } catch (e) {}
+    let url = proxyBase + encodeURIComponent(targetHref) + '&base=' + encodeURIComponent('https://vidlink.pro');
+    if (hasClean) {
         url += '&h=' + encodeURIComponent(Buffer.from(JSON.stringify(clean)).toString('base64url'));
     }
     return url;

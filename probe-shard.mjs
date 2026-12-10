@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { Buffer } from 'node:buffer';
 import nacl from 'tweetnacl';
-import { buildQueue, seasonsToProbe, titleVerdict, keyOf, MIN_CLEAN_FEED_OK_AT } from './feed-core.mjs';
+import { buildQueue, seasonsToProbe, titleVerdict, keyOf, MIN_CLEAN_FEED_OK_AT, MIN_CLEAN_PROXY_HLS_AT } from './feed-core.mjs';
 import { lightProbe, verifyStreamSource } from './light-check.mjs';
 
 const SHARD = Math.max(0, Number(process.env.SHARD_INDEX || 0));
@@ -43,10 +43,12 @@ async function run() {
     const items = source && Array.isArray(source.items) ? source.items : [];
     const stats = { shard: SHARD, queued: 0, probed: 0, alive: 0, dead: 0, limited: 0, unknown: 0, hotProbed: 0, seasonsDead: 0, gapMs: 0, sourceItems: items.length };
     const records = {}, seasonDead = {};
-    // Treat pre-fix positive records (minted without proxy-parity) as unproven so every title is freshly verified through the TV proxy.
+    // Treat pre-fix positive records (and pre-unwrap proxy-404 HLS records) as unproven so they are freshly verified through the TV proxy.
     const cleanStateRecords = {};
     for (const [k, rec] of Object.entries(state.records || {})) {
-        if (!rec || (rec.ok && Number(rec.at) < MIN_CLEAN_FEED_OK_AT)) continue;
+        if (!rec) continue;
+        if (rec.ok && Number(rec.at) < MIN_CLEAN_FEED_OK_AT) continue;
+        if (!rec.ok && rec.reason === 'proxy-404' && Number(rec.at) < MIN_CLEAN_PROXY_HLS_AT) continue;
         cleanStateRecords[k] = rec;
     }
     const queue = buildQueue(items, cleanStateRecords, Date.now(), SHARD, SHARD_TOTAL);

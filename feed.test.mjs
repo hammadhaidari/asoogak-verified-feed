@@ -379,6 +379,30 @@ test('verifyStreamSource forwards Edge-Cache-Cookie and custom headers across sb
         }
     });
     assert.deepEqual(hlsCrossHost427, { state: 'dead', reason: 'proxy-427' });
+
+    // Proxy-rewritten HLS playlist (where the proxy rewrites child segment URIs to https://proxy.example/?url=...) must NEVER double-wrap
+    const rewrittenUrls = [];
+    const proxiedRewrittenHls = await verifyStreamSource({
+        url: 'https://sbcdn7.hakunaymatata.com/hls/abc/local.m3u8',
+        type: 'hls',
+        headers: { Cookie: edgeCookie, Referer: 'https://sbcdn7.hakunaymatata.com/' }
+    }, {
+        proxies: ['https://proxy.example/?url='],
+        fetchImpl: async url => {
+            rewrittenUrls.push(url);
+            const u = new URL(url);
+            const inner = u.searchParams.get('url');
+            assert.ok(inner && !inner.startsWith('https://proxy.example/'), 'must never double-wrap proxy URL: ' + url);
+            assert.ok(u.searchParams.get('h'), 'in-scope rewritten segment must preserve &h=');
+            if (inner.endsWith('.m3u8')) {
+                const segProxyLine = 'https://proxy.example/?url=' + encodeURIComponent('https://sbcdn7.hakunaymatata.com/hls/abc/seg001.ts') + '&base=https%3A%2F%2Fvidlink.pro&h=abc';
+                return new Response('#EXTM3U\n#EXTINF:10.0,\n' + segProxyLine + '\n', { status: 206 });
+            }
+            return new Response(ts, { status: 206, headers: { 'Content-Type': 'application/octet-stream' } });
+        }
+    });
+    assert.deepEqual(proxiedRewrittenHls, { state: 'alive' });
+    assert.equal(rewrittenUrls.length, 2);
     assert.match(DEFAULT_STREAM_PROXY, /^https:\/\/streamall-alexandria-proxy-v2\..*\/\?url=$/);
 });
 

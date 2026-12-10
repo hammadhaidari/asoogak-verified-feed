@@ -15,6 +15,8 @@ export const OVERVIEW_MAX = 240;             // the TV already stores overviews 
 // Evict pre-fix positive records so purged bcdn4 titles can never be resurrected by carry-over and all titles get a fresh proxy-parity proof.
 export const MIN_CLEAN_FEED_OK_AT = 1796913000000;
 export const MIN_CLEAN_SCANNER_AT = 1796882500000;
+// Clear false proxy-404 verdicts from the brief double-wrapped HLS run (2026-12-10T14:48Z) so healthy HLS titles recover immediately.
+export const MIN_CLEAN_PROXY_HLS_AT = 1796914200000;
 
 export function isTvBlockReason(reason) {
     return /^(?:cdn|seg|proxy|resolver)-(?:427|428)$/.test(String(reason || ''));
@@ -70,6 +72,7 @@ export function buildFeed({ scannerItems, scannerRecords = {}, previousItems = [
     const take = (key, rec) => {
         if (!rec || typeof rec.ok !== 'boolean' || !Number.isFinite(rec.at)) return;
         if (rec.ok && minCleanPositiveAt > 0 && rec.at < minCleanPositiveAt) return;
+        if (!rec.ok && minCleanPositiveAt > 0 && rec.reason === 'proxy-404' && rec.at < MIN_CLEAN_PROXY_HLS_AT) return;
         const prev = records[key];
         if (!prev || rec.at >= prev.at) {
             records[key] = {
