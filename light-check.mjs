@@ -30,6 +30,28 @@ const HEADERS = {
     'X-Playback-Environment': 'dash-hevc'
 };
 const ONEROOM_UA = 'com.community.oneroom/50020115 (Linux; U; Android 15; en_US; OPPO CPH2579; Build/AP3A.240905.015.A2; Cronet/140.0.7339.51)';
+const ALLOWED_STREAM_HEADERS = new Set(['cookie', 'referer', 'origin', 'user-agent', 'authorization', 'accept', 'accept-language']);
+
+export function sanitizeStreamHeaders(rawHeaders) {
+    const out = {};
+    if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) return out;
+    for (const [k, v] of Object.entries(rawHeaders)) {
+        if (typeof k !== 'string' || typeof v !== 'string') continue;
+        const name = k.trim();
+        const lower = name.toLowerCase();
+        if (!(ALLOWED_STREAM_HEADERS.has(lower) || /^x-[a-z0-9-]+$/i.test(name))) continue;
+        const val = v.trim();
+        if (!val || val.length > 2048 || /[\r\n]/.test(val)) continue;
+        out[name] = val;
+    }
+    return out;
+}
+
+function hasSignedEdgeCookie(rawHeaders) {
+    if (!rawHeaders || typeof rawHeaders !== 'object') return false;
+    const cookie = rawHeaders.Cookie || rawHeaders.cookie || '';
+    return typeof cookie === 'string' && /Edge-Cache-Cookie=/i.test(cookie);
+}
 
 export function looksLikeMedia(bytes) {
     if (!bytes || bytes.length < 188) return false;
@@ -57,14 +79,14 @@ export function firstHlsChildUri(manifestText, hitEof = true) {
     return mapMatch ? mapMatch[1].trim() : null;
 }
 
-function resolveChildUrl(rawUri, parentUrl) {
+function resolveChildUrl(rawUri, parentUrl, sourceHeaders = null) {
     if (!rawUri || rawUri.includes('$') || rawUri.includes('{$')) return null;
     try {
         const child = new URL(rawUri, parentUrl.href);
         if (child.protocol !== 'https:') return null;
-        if (/^hcdn\d*\.hakunaymatata\.com$/i.test(child.hostname)) child.hostname = 'hcdn5.hakunaymatata.com';
+        if (!hasSignedEdgeCookie(sourceHeaders) && /^hcdn\d*\.hakunaymatata\.com$/i.test(child.hostname)) child.hostname = 'hcdn5.hakunaymatata.com';
         if (child.hostname === parentUrl.hostname) {
-            for (const key of ['Policy', 'Signature', 'Key-Pair-Id', 'token', 'expires', 'hdnts']) {
+            for (const key of ['Policy', 'Signature', 'Key-Pair-Id', 'token', 'expires', 'hdnts', 'urlprefix', 'sign', 't']) {
                 if (parentUrl.searchParams.has(key) && !child.searchParams.has(key)) {
                     child.searchParams.set(key, parentUrl.searchParams.get(key));
                 }
@@ -76,15 +98,21 @@ function resolveChildUrl(rawUri, parentUrl) {
     }
 }
 
-function buildProbeHeaders(urlObj, source, rangeSpec) {
+export function buildProbeHeaders(urlObj, source, rangeSpec) {
+    const clean = sanitizeStreamHeaders(source && source.headers);
+    const hasCustom = Object.keys(clean).length > 0;
     const isHakunaDirect = urlObj.hostname.endsWith('hakunaymatata.com') && urlObj.hostname !== 'sacdn.hakunaymatata.com';
-    return isHakunaDirect
-        ? {
-            'User-Agent': (source && source.headers && (source.headers['User-Agent'] || source.headers['user-agent'])) || ONEROOM_UA,
-            Accept: '*/*',
-            Range: rangeSpec
+    const base = isHakunaDirect
+        ? { 'User-Agent': hasCustom ? HEADERS['User-Agent'] : ONEROOM_UA, Accept: '*/*' }
+        : { ...HEADERS };
+    for (const [k, v] of Object.entries(clean)) {
+        for (const existingKey of Object.keys(base)) {
+            if (existingKey.toLowerCase() === k.toLowerCase()) delete base[existingKey];
         }
-        : { ...HEADERS, Range: rangeSpec };
+        base[k] = v;
+    }
+    if (rangeSpec) base.Range = rangeSpec;
+    return base;
 }
 
 async function readPrefixBytes(res, maxBytes) {
@@ -176,7 +204,7 @@ export async function verifyStreamSource(source, { fetchImpl = fetch, timeoutMs 
     try {
         const target = new URL(source.url);
         if (target.protocol !== 'https:') return { state: 'dead', reason: 'insecure' };
-        if (/^hcdn\d*\.hakunaymatata\.com$/i.test(target.hostname)) target.hostname = 'hcdn5.hakunaymatata.com';
+        if (!hasSignedEdgeCookie(source.headers) && /^hcdn\d*\.hakunaymatata\.com$/i.test(target.hostname)) target.hostname = 'hcdn5.hakunaymatata.com';
         const cookie = source.headers && (source.headers.Cookie || source.headers.cookie);
         if (cookie) {
             for (const part of cookie.split(';')) {

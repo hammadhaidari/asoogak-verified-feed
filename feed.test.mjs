@@ -284,3 +284,43 @@ test('DASH SegmentTemplate verification catches dead m4s chunks and verified tom
     });
     assert.deepEqual(feed.items.map(i => i.id), [102]);
 });
+
+test('verifyStreamSource forwards Edge-Cache-Cookie and custom headers across sbcdn DASH and HLS manifests + segments', async () => {
+    const edgeCookie = 'Edge-Cache-Cookie=urlprefix=abc:sign=def:t=1796815373';
+    const mpd = '<?xml version="1.0"?><MPD><Period><AdaptationSet><Representation id="0"><SegmentTemplate initialization="init-stream$RepresentationID$.m4s" media="chunk-stream$RepresentationID$-$Number%05d$.m4s" startNumber="1"/></Representation></AdaptationSet></Period></MPD>';
+    const ftyp = Buffer.alloc(200); ftyp.write('ftyp', 4, 'latin1');
+    const dashHeadersSeen = [];
+    const dashRes = await verifyStreamSource({
+        url: 'https://sbcdn7.hakunaymatata.com/dash/abc/index_web.mpd',
+        type: 'dash',
+        headers: { Cookie: edgeCookie }
+    }, {
+        fetchImpl: async (url, opts) => {
+            dashHeadersSeen.push({ url, cookie: opts.headers.Cookie });
+            if (opts.headers.Cookie !== edgeCookie) return new Response('ACCESS DENIED', { status: 403 });
+            if (url.endsWith('.mpd')) return new Response(mpd, { status: 206, headers: { 'Content-Type': 'application/octet-stream' } });
+            return new Response(ftyp, { status: 206, headers: { 'Content-Type': 'video/mp4' } });
+        }
+    });
+    assert.deepEqual(dashRes, { state: 'alive' });
+    assert.equal(dashHeadersSeen.length, 3);
+    assert.ok(dashHeadersSeen.every(s => s.cookie === edgeCookie));
+
+    const ts = Buffer.alloc(376, 0x22); ts[0] = 0x47; ts[188] = 0x47;
+    const hlsSeen = [];
+    const hlsRes = await verifyStreamSource({
+        url: 'https://sbcdn7.hakunaymatata.com/hls/abc/local.m3u8',
+        type: 'hls',
+        headers: { Cookie: edgeCookie, Referer: 'https://sbcdn7.hakunaymatata.com/', Origin: 'https://sbcdn7.hakunaymatata.com' }
+    }, {
+        fetchImpl: async (url, opts) => {
+            hlsSeen.push({ url, cookie: opts.headers.Cookie, referer: opts.headers.Referer, origin: opts.headers.Origin });
+            if (opts.headers.Cookie !== edgeCookie || opts.headers.Referer !== 'https://sbcdn7.hakunaymatata.com/') return new Response('403', { status: 403 });
+            if (url.endsWith('.m3u8')) return new Response('#EXTM3U\n#EXTINF:10.0,\nseg001.ts\n', { status: 206, headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } });
+            return new Response(ts, { status: 206, headers: { 'Content-Type': 'video/mp2t' } });
+        }
+    });
+    assert.deepEqual(hlsRes, { state: 'alive' });
+    assert.equal(hlsSeen.length, 2);
+    assert.ok(hlsSeen.every(s => s.cookie === edgeCookie && s.referer === 'https://sbcdn7.hakunaymatata.com/' && s.origin === 'https://sbcdn7.hakunaymatata.com'));
+});
