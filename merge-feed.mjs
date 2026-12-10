@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { buildFeed, proofAge, feedSummary, keyOf, buildHotItems, buildCompactPayload } from './feed-core.mjs';
+import { buildFeed, applyOutageValve, MIN_CLEAN_FEED_OK_AT, proofAge, feedSummary, keyOf, buildHotItems, buildCompactPayload } from './feed-core.mjs';
 
 const SOURCE_URL = (process.env.SOURCE_CATALOGUE_URL || '').trim();
 const PREV_FEED_URL = (process.env.FEED_CATALOGUE_URL || '').trim();
@@ -51,19 +51,30 @@ async function main() {
     const stats = { shards: outputs.length, probed: 0, alive: 0, dead: 0, limited: 0, unknown: 0, hotProbed: 0, seasonsDead: 0, left: 0 };
     for (const out of outputs) for (const name of Object.keys(stats)) if (name !== 'shards') stats[name] += Number(out.stats && out.stats[name]) || 0;
 
-    const feed = buildFeed({ scannerItems: source.items, scannerRecords: source.records || {}, previousItems: previousFeed && previousFeed.items || [], previousState, shardOutputs: [...tombstoneOutputs, ...outputs], now });
+    const rawFeed = buildFeed({
+        scannerItems: source.items,
+        scannerRecords: source.records || {},
+        previousItems: previousFeed && previousFeed.items || [],
+        previousState,
+        shardOutputs: [...tombstoneOutputs, ...outputs],
+        now,
+        minCleanPositiveAt: MIN_CLEAN_FEED_OK_AT
+    });
 
-    // Safety valve: a run that suddenly hides far more than usual is a provider/network incident, not real removals.
-    const previousHidden = new Set(Object.entries(previousFeed && previousFeed.records || {}).filter(([k, r]) => r && r.ok === false).map(([k]) => k));
-    const newlyHidden = feed.hidden.filter(h => !previousHidden.has(h.key) && !tombstoneRecords[h.key]);
-    let anomaly = null;
-    if (newlyHidden.length > Math.max(150, source.items.length * MAX_NEW_HIDDEN_SHARE)) {
-        anomaly = `Run would newly hide ${newlyHidden.length} titles (> ${Math.round(MAX_NEW_HIDDEN_SHARE * 100)}%); not publishing this run's dead verdicts.`;
-        console.error('ANOMALY: ' + anomaly);
-        // Keep previous feed's hidden set + verified TV tombstones; this run's fresh shard dead verdicts are discarded.
-        const safe = buildFeed({ scannerItems: source.items, scannerRecords: source.records || {}, previousItems: previousFeed && previousFeed.items || [], previousState, shardOutputs: tombstoneOutputs, now });
-        Object.assign(feed, safe);
-    }
+    const { feed, anomaly, newlyHidden } = applyOutageValve({
+        feed: rawFeed,
+        scannerItems: source.items,
+        scannerRecords: source.records || {},
+        previousFeed,
+        previousState,
+        tombstoneRecords,
+        tombstoneOutputs,
+        outputs,
+        now,
+        maxNewHiddenShare: MAX_NEW_HIDDEN_SHARE,
+        minCleanPositiveAt: MIN_CLEAN_FEED_OK_AT
+    });
+    if (anomaly) console.error('ANOMALY: ' + anomaly);
     const listedKeys = new Set(feed.items.map(keyOf));
     for (const [k, rec] of Object.entries(tombstoneRecords)) {
         if (!listedKeys.has(k) && !feed.publishedRecords[k]) {

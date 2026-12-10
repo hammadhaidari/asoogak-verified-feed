@@ -11,6 +11,14 @@ export const TOMBSTONE_RETAIN_MS = 7 * 24 * HOUR; // server-verified cloud tombs
 export const CARRY_ALIVE_MS = 24 * HOUR;     // a title the scanner dropped stays only 24h if we proved it alive recently...
 export const CARRY_DEEP_MS = 14 * 24 * HOUR; // ...and the scanner deep-verified it within this window
 export const OVERVIEW_MAX = 240;             // the TV already stores overviews at this length; Smart Search ranks on them, Details refetches the full text
+// Hygiene floor: any positive feed verdict minted before 2026-12-10T14:30:00Z was checked without proxy-parity / with ONEROOM_UA.
+// Evict pre-fix positive records so purged bcdn4 titles can never be resurrected by carry-over and all titles get a fresh proxy-parity proof.
+export const MIN_CLEAN_FEED_OK_AT = 1796913000000;
+export const MIN_CLEAN_SCANNER_AT = 1796882500000;
+
+export function isTvBlockReason(reason) {
+    return /^(?:cdn|seg|proxy|resolver)-(?:427|428)$/.test(String(reason || ''));
+}
 
 export function hashKey(key) {
     let h = 2166136261;
@@ -57,10 +65,11 @@ export function slimItem(item) {
 }
 
 /* Merge scanner items + previous feed + this run's probes into the next feed. */
-export function buildFeed({ scannerItems, scannerRecords = {}, previousItems = [], previousState = {}, shardOutputs = [], now = Date.now() }) {
+export function buildFeed({ scannerItems, scannerRecords = {}, previousItems = [], previousState = {}, shardOutputs = [], now = Date.now(), minCleanPositiveAt = 0 }) {
     const records = {}, seasonDead = {};
     const take = (key, rec) => {
         if (!rec || typeof rec.ok !== 'boolean' || !Number.isFinite(rec.at)) return;
+        if (rec.ok && minCleanPositiveAt > 0 && rec.at < minCleanPositiveAt) return;
         const prev = records[key];
         if (!prev || rec.at >= prev.at) {
             records[key] = {
@@ -85,6 +94,7 @@ export function buildFeed({ scannerItems, scannerRecords = {}, previousItems = [
         const key = keyOf(item);
         if (byKey.has(key)) continue;
         const rec = records[key], deepAt = Number(item.availability_at) || 0;
+        if (minCleanPositiveAt > 0 && deepAt < MIN_CLEAN_SCANNER_AT) continue;
         // The scanner let this title expire, but we proved it alive recently and the scanner deep-verified it not long ago.
         if (rec && rec.ok && now - rec.at < CARRY_ALIVE_MS && now - deepAt < CARRY_DEEP_MS) byKey.set(key, { item, source: 'carried' });
     }
@@ -127,6 +137,49 @@ export function buildFeed({ scannerItems, scannerRecords = {}, previousItems = [
     const keepSeasons = {};
     for (const [key, entry] of Object.entries(seasonDead)) if (now - entry.at < DEAD_RETAIN_MS) keepSeasons[key] = entry;
     return { items, hidden, publishedRecords: published, state: { records: keep, seasonDead: keepSeasons }, carried: [...byKey.values()].filter(e => e.source === 'carried').length };
+}
+
+/* Safety valve: a run that suddenly hides far more than usual is a provider/network incident, not real removals.
+   Explicit TV/proxy blocks (427/428) are never swallowed by the outage valve: those streams are provably unplayable on TV. */
+export function applyOutageValve({
+    feed,
+    scannerItems,
+    scannerRecords = {},
+    previousFeed = null,
+    previousState = {},
+    tombstoneRecords = {},
+    tombstoneOutputs = [],
+    outputs = [],
+    now = Date.now(),
+    maxNewHiddenShare = 0.08,
+    minCleanPositiveAt = 0
+}) {
+    const previousHidden = new Set(Object.entries(previousFeed && previousFeed.records || {}).filter(([, r]) => r && r.ok === false).map(([k]) => k));
+    const newlyHidden = feed.hidden.filter(h => !previousHidden.has(h.key) && !tombstoneRecords[h.key]);
+    const unexpectedNewlyHidden = newlyHidden.filter(h => !isTvBlockReason(h && h.reason));
+    let anomaly = null;
+    let nextFeed = feed;
+    if (unexpectedNewlyHidden.length > Math.max(150, scannerItems.length * maxNewHiddenShare)) {
+        anomaly = `Run would newly hide ${unexpectedNewlyHidden.length} titles (> ${Math.round(maxNewHiddenShare * 100)}%); not publishing this run's unexpected dead verdicts.`;
+        // Keep previous feed's hidden set + verified TV tombstones + explicit 427/428 TV-blocked verdicts; discard only unexpected dead verdicts.
+        const tvBlockOutputs = outputs.map(out => {
+            const keptRecords = {};
+            for (const [k, rec] of Object.entries(out.records || {})) {
+                if (rec && (rec.ok === true || isTvBlockReason(rec.reason))) keptRecords[k] = rec;
+            }
+            return { records: keptRecords, seasonDead: {} };
+        });
+        nextFeed = buildFeed({
+            scannerItems,
+            scannerRecords,
+            previousItems: previousFeed && previousFeed.items || [],
+            previousState,
+            shardOutputs: [...tombstoneOutputs, ...tvBlockOutputs],
+            now,
+            minCleanPositiveAt
+        });
+    }
+    return { feed: nextFeed, anomaly, newlyHidden, unexpectedNewlyHidden };
 }
 
 export function proofAge(items, records, now, hotPopularity = HOT_POPULARITY) {

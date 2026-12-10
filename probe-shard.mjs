@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { Buffer } from 'node:buffer';
 import nacl from 'tweetnacl';
-import { buildQueue, seasonsToProbe, titleVerdict, keyOf } from './feed-core.mjs';
+import { buildQueue, seasonsToProbe, titleVerdict, keyOf, MIN_CLEAN_FEED_OK_AT } from './feed-core.mjs';
 import { lightProbe, verifyStreamSource } from './light-check.mjs';
 
 const SHARD = Math.max(0, Number(process.env.SHARD_INDEX || 0));
@@ -9,7 +9,8 @@ const SHARD_TOTAL = Math.max(1, Number(process.env.SHARD_TOTAL || 12));
 const SCAN_MS = Math.max(30000, Number(process.env.SCAN_DURATION_MS || 1200000));
 const WORKERS = Math.max(1, Number(process.env.WORKER_CONCURRENCY || 4));
 const RESOLVER_KEY = (process.env.RESOLVER_KEY || '').trim();
-const PROXIES = (process.env.PROXY_URL || '').split(',').map(s => s.trim()).filter(Boolean);
+export const DEFAULT_STREAM_PROXY = 'https://streamall-alexandria-proxy-v2.cinejoy-tv-3274.workers.dev/?url=';
+const PROXIES = (process.env.PROXY_URL || DEFAULT_STREAM_PROXY).split(',').map(s => s.trim()).filter(Boolean);
 const SOURCE_URL = (process.env.SOURCE_CATALOGUE_URL || '').trim();
 const STATE_URL = (process.env.FEED_STATE_URL || '').trim();
 const sleep = ms => new Promise(r => setTimeout(r, Math.max(0, ms)));
@@ -42,7 +43,13 @@ async function run() {
     const items = source && Array.isArray(source.items) ? source.items : [];
     const stats = { shard: SHARD, queued: 0, probed: 0, alive: 0, dead: 0, limited: 0, unknown: 0, hotProbed: 0, seasonsDead: 0, gapMs: 0, sourceItems: items.length };
     const records = {}, seasonDead = {};
-    const queue = buildQueue(items, state.records || {}, Date.now(), SHARD, SHARD_TOTAL);
+    // Treat pre-fix positive records (minted without proxy-parity) as unproven so every title is freshly verified through the TV proxy.
+    const cleanStateRecords = {};
+    for (const [k, rec] of Object.entries(state.records || {})) {
+        if (!rec || (rec.ok && Number(rec.at) < MIN_CLEAN_FEED_OK_AT)) continue;
+        cleanStateRecords[k] = rec;
+    }
+    const queue = buildQueue(items, cleanStateRecords, Date.now(), SHARD, SHARD_TOTAL);
     stats.queued = queue.length;
 
     // Adaptive pacing (AIMD) shared by this runner's workers: widen on 429, narrow on success.
@@ -61,7 +68,7 @@ async function run() {
             gap = Math.max(350, Math.round(gap * 0.93)); stats.gapMs = gap;
             if (result.state === 'unknown') { await sleep(1000); continue; }
             if (result.state === 'alive' && result.source) {
-                const cdn = await verifyStreamSource(result.source);
+                const cdn = await verifyStreamSource(result.source, { proxies: PROXIES, proxyCursor });
                 if (cdn.state === 'dead') return cdn;
                 if (cdn.state !== 'alive') { await sleep(800); continue; }
             }

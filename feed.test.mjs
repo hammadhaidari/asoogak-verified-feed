@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { feedSummary, buildQueue, buildFeed, seasonsToProbe, titleVerdict, targetFor, proofAge, slimItem, hashKey, OVERVIEW_MAX, HOT_TARGET_MS, TAIL_TARGET_MS, MIN_RECHECK_MS, DEAD_RETAIN_MS, encodeCompactItem, decodeCompactItem, buildHotItems, buildCompactPayload } from './feed-core.mjs';
+import { feedSummary, buildQueue, buildFeed, applyOutageValve, isTvBlockReason, MIN_CLEAN_FEED_OK_AT, seasonsToProbe, titleVerdict, targetFor, proofAge, slimItem, hashKey, OVERVIEW_MAX, HOT_TARGET_MS, TAIL_TARGET_MS, MIN_RECHECK_MS, DEAD_RETAIN_MS, encodeCompactItem, decodeCompactItem, buildHotItems, buildCompactPayload } from './feed-core.mjs';
 import { classifyResolver, lightProbe, verifyStreamSource } from './light-check.mjs';
-import { resolverUrl } from './probe-shard.mjs';
+import { resolverUrl, DEFAULT_STREAM_PROXY } from './probe-shard.mjs';
 
 const H = 3600000, NOW = 1_000_000 * H;
 const movie = (id, popularity = 1, availabilityH = 5) => ({ id, media_type: 'movie', title: 'M' + id, popularity, overview: 'long text', availability_at: NOW - availabilityH * H, verified_v: 2 });
@@ -323,4 +323,112 @@ test('verifyStreamSource forwards Edge-Cache-Cookie and custom headers across sb
     assert.deepEqual(hlsRes, { state: 'alive' });
     assert.equal(hlsSeen.length, 2);
     assert.ok(hlsSeen.every(s => s.cookie === edgeCookie && s.referer === 'https://sbcdn7.hakunaymatata.com/' && s.origin === 'https://sbcdn7.hakunaymatata.com'));
+
+    // Proxy-parity: when stream proxy returns 427 (bcdn4 Cloudflare block), verifyStreamSource marks dead immediately without direct fallback
+    let proxyCalls = 0;
+    const bcdnBlocked = await verifyStreamSource({
+        url: 'https://bcdn4.hakunaymatata.com/resource/1.mp4?sign=x&t=1',
+        type: 'mp4'
+    }, {
+        proxies: ['https://proxy.example/?url='],
+        fetchImpl: async url => {
+            proxyCalls++;
+            assert.match(url, /^https:\/\/proxy\.example\/\?url=/);
+            return new Response('427 Forbidden', { status: 427 });
+        }
+    });
+    assert.deepEqual(bcdnBlocked, { state: 'dead', reason: 'proxy-427' });
+    assert.equal(proxyCalls, 1);
+
+    // Proxy-parity on DASH & HLS child segments: scoped &h= on same directory and immediate proxy-427 catch on cross-host segment
+    const proxiedUrls = [];
+    const proxiedDash = await verifyStreamSource({
+        url: 'https://sbcdn7.hakunaymatata.com/dash/abc/index_web.mpd',
+        type: 'dash',
+        headers: { Cookie: edgeCookie }
+    }, {
+        proxies: ['https://proxy.example/?url='],
+        fetchImpl: async url => {
+            proxiedUrls.push(url);
+            const u = new URL(url);
+            assert.equal(u.origin, 'https://proxy.example');
+            const targetUrl = u.searchParams.get('url');
+            assert.ok(u.searchParams.get('h'), 'in-scope proxy probe must carry &h=');
+            if (targetUrl.endsWith('.mpd')) return new Response(mpd, { status: 206, headers: { 'Content-Type': 'application/octet-stream' } });
+            return new Response(ftyp, { status: 206, headers: { 'Content-Type': 'video/mp4' } });
+        }
+    });
+    assert.deepEqual(proxiedDash, { state: 'alive' });
+    assert.equal(proxiedUrls.length, 3, 'manifest + init + first chunk all verified via proxy');
+
+    const hlsCrossHost427 = await verifyStreamSource({
+        url: 'https://sbcdn7.hakunaymatata.com/hls/abc/master.m3u8',
+        type: 'hls',
+        headers: { Cookie: edgeCookie }
+    }, {
+        proxies: ['https://proxy.example/?url='],
+        fetchImpl: async url => {
+            const u = new URL(url);
+            const targetUrl = u.searchParams.get('url');
+            if (targetUrl.endsWith('master.m3u8')) {
+                assert.ok(u.searchParams.get('h'));
+                return new Response('#EXTM3U\n#EXTINF:6.0,\nhttps://bcdn4.hakunaymatata.com/seg001.ts\n', { status: 206 });
+            }
+            assert.equal(u.searchParams.get('h'), null, 'cross-origin segment must not receive sbcdn cookie &h=');
+            return new Response('427 Blocked', { status: 427 });
+        }
+    });
+    assert.deepEqual(hlsCrossHost427, { state: 'dead', reason: 'proxy-427' });
+    assert.match(DEFAULT_STREAM_PROXY, /^https:\/\/streamall-alexandria-proxy-v2\..*\/\?url=$/);
+});
+
+test('427/428 outage valve never swallows TV-blocked verdicts and hygiene floor prevents carrying over pre-fix poisoned titles', () => {
+    const now = MIN_CLEAN_FEED_OK_AT + 60000;
+    // 1. Mass 427/428 wave (200 titles out of 1000 = 20% > 8%) must NOT trip the outage valve
+    const items = Array.from({ length: 1000 }, (_, i) => ({
+        id: i + 1, media_type: 'movie', title: 'M' + (i + 1), popularity: 10, availability_at: now - 3600000, verified_v: 4
+    }));
+    const blockRecords = {};
+    for (let i = 1; i <= 200; i++) blockRecords['movie:' + i] = { ok: false, at: now, reason: i % 2 === 0 ? 'proxy-427' : 'cdn-428' };
+    const raw427 = buildFeed({ scannerItems: items, shardOutputs: [{ records: blockRecords, seasonDead: {} }], now, minCleanPositiveAt: MIN_CLEAN_FEED_OK_AT });
+    const res427 = applyOutageValve({
+        feed: raw427, scannerItems: items, outputs: [{ records: blockRecords, seasonDead: {} }], now, maxNewHiddenShare: 0.08, minCleanPositiveAt: MIN_CLEAN_FEED_OK_AT
+    });
+    assert.equal(res427.anomaly, null, 'explicit 427/428 TV blocks never trip the outage valve');
+    assert.equal(res427.feed.items.length, 800);
+    assert.equal(res427.feed.hidden.length, 200);
+    assert.equal(isTvBlockReason('proxy-427'), true);
+    assert.equal(isTvBlockReason('resolver-428'), true);
+    assert.equal(isTvBlockReason('cdn-403'), false);
+
+    // 2. Mixed wave: 180 unexpected cdn-403 + 25 proxy-427 -> trips outage valve for 403s, but STILL hides all 25 proxy-427 titles
+    const mixedRecords = {};
+    for (let i = 1; i <= 180; i++) mixedRecords['movie:' + i] = { ok: false, at: now, reason: 'cdn-403' };
+    for (let i = 181; i <= 205; i++) mixedRecords['movie:' + i] = { ok: false, at: now, reason: 'proxy-427' };
+    const rawMixed = buildFeed({ scannerItems: items, shardOutputs: [{ records: mixedRecords, seasonDead: {} }], now, minCleanPositiveAt: MIN_CLEAN_FEED_OK_AT });
+    const resMixed = applyOutageValve({
+        feed: rawMixed, scannerItems: items, outputs: [{ records: mixedRecords, seasonDead: {} }], now, maxNewHiddenShare: 0.08, minCleanPositiveAt: MIN_CLEAN_FEED_OK_AT
+    });
+    assert.ok(resMixed.anomaly, 'unexpected 403 wave trips the outage valve');
+    assert.equal(resMixed.feed.items.length, 975, 'unexpected 403s restored, while all 25 proxy-427 titles remain hidden');
+    assert.equal(resMixed.feed.hidden.length, 25);
+    assert.ok(resMixed.feed.hidden.every(h => h.reason === 'proxy-427'));
+
+    // 3. Hygiene floor refuses to resurrect purged titles from previousItems using pre-fix positive feed-state records
+    const purgedPrev = { id: 9999, media_type: 'tv', name: 'Purged Show', popularity: 50, availability_at: MIN_CLEAN_FEED_OK_AT - 3600000, verified_v: 3 };
+    const cleanScan = { id: 550, media_type: 'movie', title: 'Fight Club', popularity: 80, availability_at: now - 10000, verified_v: 4 };
+    const hygieneFeed = buildFeed({
+        scannerItems: [cleanScan],
+        previousItems: [purgedPrev],
+        previousState: {
+            records: {
+                'tv:9999': { ok: true, at: MIN_CLEAN_FEED_OK_AT - 1000 },
+                'movie:550': { ok: false, at: MIN_CLEAN_FEED_OK_AT - 50000, reason: 'cdn-404' }
+            }
+        },
+        now,
+        minCleanPositiveAt: MIN_CLEAN_FEED_OK_AT
+    });
+    assert.deepEqual(hygieneFeed.items.map(i => i.id), [550], 'pre-fix positive record cannot carry over a purged title');
+    assert.equal(hygieneFeed.carried, 0);
 });

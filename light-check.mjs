@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer';
    Classification matches the TV's own open-time pre-flight and catches dead CDNs (403/404/428/not-media) and trailers. */
 export function classifyResolver(status, data) {
     if (!status || status === 429 || status >= 500) return { state: status === 429 ? 'limited' : 'unknown' };
-    if (status !== 200) return [400, 403, 404, 410, 422, 428].includes(status) ? { state: 'dead', reason: 'resolver-' + status } : { state: 'unknown' };
+    if (status !== 200) return [400, 403, 404, 410, 422, 427, 428].includes(status) ? { state: 'dead', reason: 'resolver-' + status } : { state: 'unknown' };
     const stream = data && data.stream;
     if (!stream) return { state: 'dead', reason: 'no-stream' };
     const qualities = stream.qualities || {};
@@ -29,7 +29,6 @@ const HEADERS = {
     'User-Agent': 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 9.0) AppleWebKit/537.36 (KHTML, like Gecko) 120.0.6099.5/9.0 TV Safari/537.36',
     'X-Playback-Environment': 'dash-hevc'
 };
-const ONEROOM_UA = 'com.community.oneroom/50020115 (Linux; U; Android 15; en_US; OPPO CPH2579; Build/AP3A.240905.015.A2; Cronet/140.0.7339.51)';
 const ALLOWED_STREAM_HEADERS = new Set(['cookie', 'referer', 'origin', 'user-agent', 'authorization', 'accept', 'accept-language']);
 
 export function sanitizeStreamHeaders(rawHeaders) {
@@ -100,14 +99,11 @@ function resolveChildUrl(rawUri, parentUrl, sourceHeaders = null) {
 
 export function buildProbeHeaders(urlObj, source, rangeSpec) {
     const clean = sanitizeStreamHeaders(source && source.headers);
-    const hasCustom = Object.keys(clean).length > 0;
-    const isBcdn = /^bcdn\d*\.hakunaymatata\.com$/i.test(urlObj.hostname);
     const isHakunaDirect = urlObj.hostname.endsWith('hakunaymatata.com') && urlObj.hostname !== 'sacdn.hakunaymatata.com';
-    const base = isBcdn
+    // Always probe with TV User-Agent (never spoof Android ONEROOM_UA) to match real Samsung TV playback.
+    const base = isHakunaDirect
         ? { 'User-Agent': HEADERS['User-Agent'], Accept: '*/*' }
-        : isHakunaDirect
-            ? { 'User-Agent': hasCustom ? HEADERS['User-Agent'] : ONEROOM_UA, Accept: '*/*' }
-            : { ...HEADERS };
+        : { ...HEADERS };
     for (const [k, v] of Object.entries(clean)) {
         for (const existingKey of Object.keys(base)) {
             if (existingKey.toLowerCase() === k.toLowerCase()) delete base[existingKey];
@@ -116,6 +112,15 @@ export function buildProbeHeaders(urlObj, source, rangeSpec) {
     }
     if (rangeSpec) base.Range = rangeSpec;
     return base;
+}
+
+export function buildProxyProbeUrl(proxyBase, targetHref, sourceHeaders) {
+    let url = proxyBase + encodeURIComponent(targetHref) + '&base=' + encodeURIComponent('https://vidlink.pro');
+    const clean = sanitizeStreamHeaders(sourceHeaders);
+    if (Object.keys(clean).length) {
+        url += '&h=' + encodeURIComponent(Buffer.from(JSON.stringify(clean)).toString('base64url'));
+    }
+    return url;
 }
 
 async function readPrefixBytes(res, maxBytes) {
@@ -146,16 +151,52 @@ function looksLikeBadSegment(bytes, contentType, isEncrypted) {
     return false;
 }
 
-async function probeMediaSegment(segUrl, source, isEncrypted, fetchImpl, timeoutMs) {
+const DEFINITIVE_CDN_STATUSES = [400, 401, 403, 404, 410, 416, 422, 427, 428];
+
+async function fetchWithProxyParity(urlObj, source, rangeSpec, { fetchImpl, timeoutMs, proxies, proxyCursor, scopeOrigin, scopeDir }) {
+    if (Array.isArray(proxies) && proxies.length) {
+        const pBase = proxies[proxyCursor.n++ % proxies.length];
+        const inScope = !scopeOrigin || (urlObj.origin === scopeOrigin && urlObj.pathname.startsWith(scopeDir || '/'));
+        const pHref = buildProxyProbeUrl(pBase, urlObj.href, inScope ? source.headers : null);
+        try {
+            const pRes = await fetchImpl(pHref, {
+                headers: { Range: rangeSpec, 'User-Agent': HEADERS['User-Agent'] },
+                signal: AbortSignal.timeout(timeoutMs),
+                redirect: 'follow'
+            });
+            if (DEFINITIVE_CDN_STATUSES.includes(pRes.status)) {
+                try { await pRes?.body?.cancel?.(); } catch (e) {}
+                return { dead: true, reason: 'proxy-' + pRes.status };
+            }
+            if (pRes.ok || pRes.status === 206) {
+                return { res: pRes };
+            }
+            try { await pRes?.body?.cancel?.(); } catch (e) {}
+        } catch (e) {}
+    }
+    const res = await fetchImpl(urlObj.href, {
+        headers: buildProbeHeaders(urlObj, source, rangeSpec),
+        signal: AbortSignal.timeout(timeoutMs),
+        redirect: 'follow'
+    });
+    return { res };
+}
+
+async function probeMediaSegment(segUrl, source, isEncrypted, fetchImpl, timeoutMs, proxyOpts = {}) {
     let segRes;
     try {
-        segRes = await fetchImpl(segUrl.href, {
-            headers: buildProbeHeaders(segUrl, source, 'bytes=0-1023'),
-            signal: AbortSignal.timeout(timeoutMs),
-            redirect: 'follow'
+        const out = await fetchWithProxyParity(segUrl, source, 'bytes=0-1023', {
+            fetchImpl,
+            timeoutMs,
+            proxies: proxyOpts.proxies || [],
+            proxyCursor: proxyOpts.proxyCursor || { n: 0 },
+            scopeOrigin: proxyOpts.scopeOrigin || '',
+            scopeDir: proxyOpts.scopeDir || '/'
         });
+        if (out.dead) return { state: 'dead', reason: out.reason };
+        segRes = out.res;
         if (segRes.status === 429) return { state: 'limited' };
-        if ([400, 401, 403, 404, 410, 416, 422, 427, 428].includes(segRes.status)) return { state: 'dead', reason: 'seg-' + segRes.status };
+        if (DEFINITIVE_CDN_STATUSES.includes(segRes.status)) return { state: 'dead', reason: 'seg-' + segRes.status };
         if (!segRes.ok && segRes.status !== 206) return { state: 'unknown' };
         const { bytes } = await readPrefixBytes(segRes, 1024);
         if (!bytes) return { state: 'alive' };
@@ -170,13 +211,13 @@ async function probeMediaSegment(segUrl, source, isEncrypted, fetchImpl, timeout
     }
 }
 
-export function extractDashSegmentUrls(mpdText, manifestUrl) {
+export function extractDashSegmentUrls(mpdText, manifestUrl, sourceHeaders = null) {
     const urls = [];
     if (!mpdText || !manifestUrl) return urls;
     const text = String(mpdText);
     const seen = new Set();
     const pushUrl = (raw) => {
-        const resolved = resolveChildUrl(raw, manifestUrl);
+        const resolved = resolveChildUrl(raw, manifestUrl, sourceHeaders);
         if (!resolved || /\/$/.test(resolved.pathname) || seen.has(resolved.href)) return;
         seen.add(resolved.href);
         urls.push(resolved);
@@ -201,7 +242,7 @@ export function extractDashSegmentUrls(mpdText, manifestUrl) {
     return urls;
 }
 
-export async function verifyStreamSource(source, { fetchImpl = fetch, timeoutMs = 9000 } = {}) {
+export async function verifyStreamSource(source, { fetchImpl = fetch, timeoutMs = 9000, proxies = [], proxyCursor = { n: 0 } } = {}) {
     if (!source || !source.url) return { state: 'dead', reason: 'no-stream' };
     let res;
     try {
@@ -218,10 +259,17 @@ export async function verifyStreamSource(source, { fetchImpl = fetch, timeoutMs 
                 if (mapped) target.searchParams.set(mapped, part.slice(sep + 1).trim());
             }
         }
-        const probeHeaders = buildProbeHeaders(target, source, 'bytes=0-8191');
-        res = await fetchImpl(target.href, { headers: probeHeaders, signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' });
+        const scopeOrigin = target.origin;
+        const scopeDir = target.pathname.slice(0, target.pathname.lastIndexOf('/') + 1);
+        const proxyOpts = { proxies, proxyCursor, scopeOrigin, scopeDir };
+        // Proxy-parity check: when proxies (the TV's Cloudflare stream proxy) are configured, verify manifests and segments
+        // through the exact proxy path the TV uses so any CDN that blocks Cloudflare Workers (427) or rejects proxy
+        // header forwarding (403/428) is caught before the title can ever reach the TV.
+        const mainOut = await fetchWithProxyParity(target, source, 'bytes=0-8191', { fetchImpl, timeoutMs, ...proxyOpts });
+        if (mainOut.dead) return { state: 'dead', reason: mainOut.reason };
+        res = mainOut.res;
         if (res.status === 429) return { state: 'limited' };
-        if ([400, 401, 403, 404, 410, 416, 422, 427, 428].includes(res.status)) return { state: 'dead', reason: 'cdn-' + res.status };
+        if (DEFINITIVE_CDN_STATUSES.includes(res.status)) return { state: 'dead', reason: 'cdn-' + res.status };
         if (!res.ok && res.status !== 206) return { state: 'unknown' };
         const { bytes, hitEof } = await readPrefixBytes(res, 8192);
         if (!bytes) return { state: 'alive' };
@@ -231,10 +279,10 @@ export async function verifyStreamSource(source, { fetchImpl = fetch, timeoutMs 
             const text = bytes.toString('utf8');
             if (!/<(?:\w+:)?MPD\b/i.test(text)) return { state: 'dead', reason: 'bad-mpd' };
             const hasDrm = /<(?:\w+:)?ContentProtection\b/i.test(text);
-            const dashTargets = extractDashSegmentUrls(text, target);
+            const dashTargets = extractDashSegmentUrls(text, target, source.headers);
             if (dashTargets.length) {
                 for (const segUrl of dashTargets.slice(0, 2)) {
-                    const segVerdict = await probeMediaSegment(segUrl, source, hasDrm, fetchImpl, timeoutMs);
+                    const segVerdict = await probeMediaSegment(segUrl, source, hasDrm, fetchImpl, timeoutMs, proxyOpts);
                     if (segVerdict.state !== 'alive') return segVerdict;
                 }
             }
@@ -247,17 +295,15 @@ export async function verifyStreamSource(source, { fetchImpl = fetch, timeoutMs 
             if (!childUri) {
                 return /#EXT-X-ENDLIST/i.test(text) ? { state: 'dead', reason: 'empty-m3u8' } : { state: 'alive' };
             }
-            const childUrl = resolveChildUrl(childUri, target);
+            const childUrl = resolveChildUrl(childUri, target, source.headers);
             if (!childUrl || /\.vtt(?:[?#]|$)/i.test(childUrl.pathname)) return { state: 'alive' };
             let childRes;
             try {
-                childRes = await fetchImpl(childUrl.href, {
-                    headers: buildProbeHeaders(childUrl, source, 'bytes=0-8191'),
-                    signal: AbortSignal.timeout(timeoutMs),
-                    redirect: 'follow'
-                });
+                const childOut = await fetchWithProxyParity(childUrl, source, 'bytes=0-8191', { fetchImpl, timeoutMs, ...proxyOpts });
+                if (childOut.dead) return { state: 'dead', reason: childOut.reason };
+                childRes = childOut.res;
                 if (childRes.status === 429) return { state: 'limited' };
-                if ([400, 401, 403, 404, 410, 416, 422, 427, 428].includes(childRes.status)) return { state: 'dead', reason: 'seg-' + childRes.status };
+                if (DEFINITIVE_CDN_STATUSES.includes(childRes.status)) return { state: 'dead', reason: 'seg-' + childRes.status };
                 if (!childRes.ok && childRes.status !== 206) return { state: 'unknown' };
                 const { bytes: childBytes, hitEof: childEof } = await readPrefixBytes(childRes, 8192);
                 if (!childBytes) return { state: 'alive' };
@@ -267,10 +313,10 @@ export async function verifyStreamSource(source, { fetchImpl = fetch, timeoutMs 
                     if (!segUri) {
                         return /#EXT-X-ENDLIST/i.test(childText) ? { state: 'dead', reason: 'empty-m3u8' } : { state: 'alive' };
                     }
-                    const segUrl = resolveChildUrl(segUri, childUrl);
+                    const segUrl = resolveChildUrl(segUri, childUrl, source.headers);
                     if (!segUrl || /\.vtt(?:[?#]|$)/i.test(segUrl.pathname)) return { state: 'alive' };
                     const childEncrypted = /#EXT-X-KEY:[^\r\n]*METHOD=(?!NONE)/i.test(childText);
-                    return await probeMediaSegment(segUrl, source, childEncrypted, fetchImpl, timeoutMs);
+                    return await probeMediaSegment(segUrl, source, childEncrypted, fetchImpl, timeoutMs, proxyOpts);
                 }
                 const parentEncrypted = /#EXT-X-KEY:[^\r\n]*METHOD=(?!NONE)/i.test(text);
                 if (looksLikeBadSegment(childBytes, childRes.headers?.get?.('Content-Type'), parentEncrypted)) {

@@ -64,7 +64,7 @@ jobs:
           SHARD_INDEX: ${{ matrix.shard }}
           SHARD_TOTAL: ${{ needs.plan.outputs.shards }}
           RESOLVER_KEY: ${{ secrets.RESOLVER_KEY }}
-          PROXY_URL: ${{ secrets.PROXY_URL }}
+          PROXY_URL: ${{ secrets.PROXY_URL || vars.PROXY_URL || 'https://streamall-alexandria-proxy-v2.cinejoy-tv-3274.workers.dev/?url=' }}
         run: node probe-shard.mjs
       - uses: actions/upload-artifact@v4
         with:
