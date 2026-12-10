@@ -101,10 +101,13 @@ function resolveChildUrl(rawUri, parentUrl, sourceHeaders = null) {
 export function buildProbeHeaders(urlObj, source, rangeSpec) {
     const clean = sanitizeStreamHeaders(source && source.headers);
     const hasCustom = Object.keys(clean).length > 0;
+    const isBcdn = /^bcdn\d*\.hakunaymatata\.com$/i.test(urlObj.hostname);
     const isHakunaDirect = urlObj.hostname.endsWith('hakunaymatata.com') && urlObj.hostname !== 'sacdn.hakunaymatata.com';
-    const base = isHakunaDirect
-        ? { 'User-Agent': hasCustom ? HEADERS['User-Agent'] : ONEROOM_UA, Accept: '*/*' }
-        : { ...HEADERS };
+    const base = isBcdn
+        ? { 'User-Agent': HEADERS['User-Agent'], Accept: '*/*' }
+        : isHakunaDirect
+            ? { 'User-Agent': hasCustom ? HEADERS['User-Agent'] : ONEROOM_UA, Accept: '*/*' }
+            : { ...HEADERS };
     for (const [k, v] of Object.entries(clean)) {
         for (const existingKey of Object.keys(base)) {
             if (existingKey.toLowerCase() === k.toLowerCase()) delete base[existingKey];
@@ -152,7 +155,7 @@ async function probeMediaSegment(segUrl, source, isEncrypted, fetchImpl, timeout
             redirect: 'follow'
         });
         if (segRes.status === 429) return { state: 'limited' };
-        if ([400, 401, 403, 404, 410, 416, 422, 428].includes(segRes.status)) return { state: 'dead', reason: 'seg-' + segRes.status };
+        if ([400, 401, 403, 404, 410, 416, 422, 427, 428].includes(segRes.status)) return { state: 'dead', reason: 'seg-' + segRes.status };
         if (!segRes.ok && segRes.status !== 206) return { state: 'unknown' };
         const { bytes } = await readPrefixBytes(segRes, 1024);
         if (!bytes) return { state: 'alive' };
@@ -218,7 +221,7 @@ export async function verifyStreamSource(source, { fetchImpl = fetch, timeoutMs 
         const probeHeaders = buildProbeHeaders(target, source, 'bytes=0-8191');
         res = await fetchImpl(target.href, { headers: probeHeaders, signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' });
         if (res.status === 429) return { state: 'limited' };
-        if ([400, 401, 403, 404, 410, 416, 422, 428].includes(res.status)) return { state: 'dead', reason: 'cdn-' + res.status };
+        if ([400, 401, 403, 404, 410, 416, 422, 427, 428].includes(res.status)) return { state: 'dead', reason: 'cdn-' + res.status };
         if (!res.ok && res.status !== 206) return { state: 'unknown' };
         const { bytes, hitEof } = await readPrefixBytes(res, 8192);
         if (!bytes) return { state: 'alive' };
@@ -254,7 +257,7 @@ export async function verifyStreamSource(source, { fetchImpl = fetch, timeoutMs 
                     redirect: 'follow'
                 });
                 if (childRes.status === 429) return { state: 'limited' };
-                if ([400, 401, 403, 404, 410, 416, 422, 428].includes(childRes.status)) return { state: 'dead', reason: 'seg-' + childRes.status };
+                if ([400, 401, 403, 404, 410, 416, 422, 427, 428].includes(childRes.status)) return { state: 'dead', reason: 'seg-' + childRes.status };
                 if (!childRes.ok && childRes.status !== 206) return { state: 'unknown' };
                 const { bytes: childBytes, hitEof: childEof } = await readPrefixBytes(childRes, 8192);
                 if (!childBytes) return { state: 'alive' };
